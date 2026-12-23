@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AMOLED Pure Black -->
+    <color name="amoled_black">#000000</color>
+    <color name="surface_dark">#121212</color>
+    <color name="surface_elevated">#1E1E1E</color>
+
+    <!-- Pantone Pastel Shades untuk Android 13+ -->
+    <color name="pantone_serenity">#92A8D1</color>      <!-- Biru Pastel -->
+    <color name="pantone_rose_quartz">#F7CAC9</color>   <!-- Merah Muda Pastel -->
+    <color name="pantone_peach_fuzz">#FFBE98</color>    <!-- Persik Pastel -->
+    <color name="pantone_mint_pastel">#B5EAD7</color>   <!-- Hijau Mint Pastel -->
+    <color name="pantone_lavender">#C3B1E1</color>      <!-- Lavender Pastel -->
+
+    <color name="text_primary">#F5F5F5</color>
+    <color name="text_secondary">#B0B0B0</color>
+    <color name="polygon_fill">#40B5EAD7</color>
+</resources>

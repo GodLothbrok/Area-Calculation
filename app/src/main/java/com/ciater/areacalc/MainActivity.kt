@@ -6,10 +6,18 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var locationManager: LocationManager
     private val pointsList = ArrayList<GeoPointItem>(32)
     private val polygonOverlay = Polygon()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private enum class MapMode {
         AMOLED_DARK,
@@ -47,7 +56,6 @@ class MainActivity : AppCompatActivity() {
     private var currentMapMode = MapMode.AMOLED_DARK
     private var hybridLabelsOverlay: TilesOverlay? = null
 
-    // Sumber citra satelit resolusi tinggi Esri World Imagery
     private val esriSatelliteSource: OnlineTileSourceBase = object : XYTileSource(
         "EsriWorldImagery",
         0, 19, 256, ".jpg",
@@ -61,7 +69,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Lapisan label jalan & nama tempat transparan untuk mode Hybrid
     private val cartoDarkLabelsSource: OnlineTileSourceBase = object : XYTileSource(
         "CartoOnlyLabels",
         0, 19, 256, ".png",
@@ -81,7 +88,7 @@ class MainActivity : AppCompatActivity() {
         val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                       permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
-            fetchCurrentGpsLocation()
+            fetchAveragedGpsLocation()
         } else {
             Toast.makeText(this, "Izin lokasi diperlukan untuk GPS langsung", Toast.LENGTH_SHORT).show()
         }
@@ -90,7 +97,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Konfigurasi osmdroid ringan & batas cache memori untuk Note 20 Ultra
         val osmConfig = Configuration.getInstance()
         osmConfig.userAgentValue = packageName
         osmConfig.osmdroidTileCache = File(cacheDir, "osmdroid_tiles")
@@ -109,16 +115,13 @@ class MainActivity : AppCompatActivity() {
         val map = binding.mapView
         map.setMultiTouchControls(true)
         map.controller.setZoom(18.0)
-        // Default ke Ubud, Bali
         map.controller.setCenter(GeoPoint(-8.5069, 115.2625))
 
-        // Inisialisasi poligon area
         polygonOverlay.fillPaint.color = ContextCompat.getColor(this, R.color.polygon_fill)
         polygonOverlay.outlinePaint.color = ContextCompat.getColor(this, R.color.pantone_mint_pastel)
         polygonOverlay.outlinePaint.strokeWidth = 4f
         map.overlays.add(polygonOverlay)
 
-        // Dukungan ketuk langsung pada layar peta untuk menaruh pin
         val mapEventsReceiver = object : MapEventsReceiver {
             override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
                 addPoint(p.latitude, p.longitude, "MAP")
@@ -136,7 +139,6 @@ class MainActivity : AppCompatActivity() {
         val map = binding.mapView
         currentMapMode = mode
 
-        // Hapus overlay label hybrid jika sebelumnya aktif
         hybridLabelsOverlay?.let {
             map.overlays.remove(it)
             it.onDetach(map)
@@ -153,14 +155,12 @@ class MainActivity : AppCompatActivity() {
                 map.overlayManager.tilesOverlay.setColorFilter(null)
                 map.setTileSource(esriSatelliteSource)
 
-                // Tambahkan lapisan label jalan & batas wilayah di atas citra satelit
                 val labelProvider = MapTileProviderBasic(applicationContext, cartoDarkLabelsSource)
                 val labelOverlay = TilesOverlay(labelProvider, applicationContext).apply {
-                    loadingBackgroundColor = android.graphics.Color.TRANSPARENT
-                    loadingLineColor = android.graphics.Color.TRANSPARENT
+                    loadingBackgroundColor = Color.TRANSPARENT
+                    loadingLineColor = Color.TRANSPARENT
                 }
                 hybridLabelsOverlay = labelOverlay
-                // Sisipkan tepat di atas base map (index 0) agar berada di bawah poligon & marker
                 map.overlays.add(0, labelOverlay)
                 binding.btnMapMode.text = "Mode: Hybrid"
             }
@@ -254,8 +254,7 @@ class MainActivity : AppCompatActivity() {
         val labels = records.map { rec ->
             String.format(
                 Locale.US,
-                "%s
-%.2f m² (%d titik) • %s",
+                "%s\n%.2f m² (%d titik) • %s",
                 rec.title,
                 rec.areaSqM,
                 rec.points.size,
@@ -313,7 +312,7 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (hasFine) {
-            fetchCurrentGpsLocation()
+            fetchAveragedGpsLocation()
         } else {
             locationPermissionRequest.launch(
                 arrayOf(
@@ -324,22 +323,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Multi-Sample GPS Averaging: mengumpulkan hingga 4 sampel selama maks 3 detik,
+     * menghitung rata-rata tertimbang berdasarkan akurasi satelit, lalu mematikan GPS.
+     */
     @SuppressLint("MissingPermission")
-    private fun fetchCurrentGpsLocation() {
-        binding.tvStatus.text = "Mencari sinyal satelit GPS..."
+    private fun fetchAveragedGpsLocation() {
+        binding.tvStatus.text = "Mengunci & merata-rata sinyal GPS (maks 3 dtk)..."
         binding.btnAddGps.isEnabled = false
 
-        val singleListener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                locationManager.removeUpdates(this)
-                binding.btnAddGps.isEnabled = true
+        val samples = ArrayList<Location>(4)
+        var finished = false
+        lateinit var listener: LocationListener
 
-                val geo = GeoPoint(location.latitude, location.longitude)
-                binding.mapView.controller.animateTo(geo)
-                addPoint(location.latitude, location.longitude, "GPS (±${location.accuracy.toInt()}m)")
+        fun finalizeSamples() {
+            if (finished) return
+            finished = true
+            locationManager.removeUpdates(listener)
+            binding.btnAddGps.isEnabled = true
+
+            if (samples.isEmpty()) {
+                binding.tvStatus.text = "Sinyal GPS belum terkunci, coba lagi"
+                return
+            }
+
+            var weightSum = 0.0
+            var weightedLat = 0.0
+            var weightedLon = 0.0
+            var bestAcc = Float.MAX_VALUE
+
+            for (loc in samples) {
+                val acc = loc.accuracy.coerceAtLeast(1.0f)
+                if (acc < bestAcc) bestAcc = acc
+                val w = 1.0 / (acc * acc)
+                weightSum += w
+                weightedLat += loc.latitude * w
+                weightedLon += loc.longitude * w
+            }
+
+            val finalLat = weightedLat / weightSum
+            val finalLon = weightedLon / weightSum
+
+            binding.mapView.controller.animateTo(GeoPoint(finalLat, finalLon))
+            addPoint(finalLat, finalLon, "GPS[${samples.size}x] ±${bestAcc.toInt()}m")
+        }
+
+        val timeoutRunnable = Runnable { finalizeSamples() }
+
+        listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                samples.add(location)
+                binding.tvStatus.text = "Sampel GPS: ${samples.size}/4 (±${location.accuracy.toInt()}m)..."
+                if (samples.size >= 4) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    finalizeSamples()
+                }
             }
 
             override fun onProviderDisabled(provider: String) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                finished = true
                 locationManager.removeUpdates(this)
                 binding.btnAddGps.isEnabled = true
                 Toast.makeText(this@MainActivity, "Aktifkan GPS perangkat", Toast.LENGTH_SHORT).show()
@@ -352,7 +395,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 LocationManager.NETWORK_PROVIDER
             }
-            locationManager.requestLocationUpdates(provider, 0L, 0f, singleListener)
+            locationManager.requestLocationUpdates(provider, 300L, 0f, listener)
+            mainHandler.postDelayed(timeoutRunnable, 3000L)
         } catch (e: Exception) {
             binding.btnAddGps.isEnabled = true
             binding.tvStatus.text = "Gagal mengakses GPS: ${e.message}"
@@ -364,10 +408,37 @@ class MainActivity : AppCompatActivity() {
         redrawMapAndCalculate()
     }
 
+    /**
+     * Membuat badge teks kecil untuk menampilkan panjang sisi (meter) di tengah garis poligon.
+     */
+    private fun createEdgeDistanceBadge(text: String): BitmapDrawable {
+        val paintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFBE98") // Pantone Peach Fuzz
+            textSize = 28f
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        val paintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC000000")
+            style = Paint.Style.FILL
+        }
+
+        val textWidth = paintText.measureText(text)
+        val padX = 14f
+        val padY = 8f
+        val width = (textWidth + padX * 2).toInt().coerceAtLeast(1)
+        val height = (34f + padY * 2).toInt()
+
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), 8f, 8f, paintBg)
+        canvas.drawText(text, width * 0.5f, height * 0.5f + 10f, paintText)
+
+        return BitmapDrawable(resources, bmp)
+    }
+
     private fun redrawMapAndCalculate() {
         val map = binding.mapView
-
-        // Bersihkan marker lama tanpa menghapus overlay peta & poligon
         map.overlays.removeAll { it is Marker }
 
         val geoPoints = ArrayList<GeoPoint>(pointsList.size)
@@ -380,8 +451,42 @@ class MainActivity : AppCompatActivity() {
             marker.position = gp
             marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
             marker.title = "Titik #${index + 1} (${item.source})"
-            marker.snippet = String.format(Locale.US, "%.6f, %.6f", item.latitude, item.longitude)
+            marker.snippet = String.format(Locale.US, "%.6f, %.6f (Tahan & geser untuk koreksi)", item.latitude, item.longitude)
+
+            // Aktifkan drag-and-drop pin untuk koreksi presisi batas lahan
+            marker.isDraggable = true
+            marker.setOnMarkerDragListener(object : Marker.OnMarkerDragListener {
+                override fun onMarkerDrag(m: Marker) {}
+                override fun onMarkerDragStart(m: Marker) {}
+                override fun onMarkerDragEnd(m: Marker) {
+                    val pos = m.position
+                    pointsList[index] = GeoPointItem(pos.latitude, pos.longitude, "DRAG")
+                    redrawMapAndCalculate()
+                }
+            })
+
             map.overlays.add(marker)
+        }
+
+        // Gambar label panjang setiap sisi di titik tengah garis
+        val count = pointsList.size
+        if (count >= 2) {
+            val edgeCount = if (count == 2) 1 else count
+            for (i in 0 until edgeCount) {
+                val p1 = pointsList[i]
+                val p2 = pointsList[(i + 1) % count]
+                val dist = AreaMath.distanceMeters(p1.latitude, p1.longitude, p2.latitude, p2.longitude)
+
+                val midLat = (p1.latitude + p2.latitude) * 0.5
+                val midLon = (p1.longitude + p2.longitude) * 0.5
+
+                val labelMarker = Marker(map)
+                labelMarker.position = GeoPoint(midLat, midLon)
+                labelMarker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                labelMarker.icon = createEdgeDistanceBadge(String.format(Locale.US, "%.1fm", dist))
+                labelMarker.setInfoWindow(null)
+                map.overlays.add(labelMarker)
+            }
         }
 
         polygonOverlay.points = geoPoints
@@ -389,12 +494,21 @@ class MainActivity : AppCompatActivity() {
 
         val areaSqM = AreaMath.calculatePolygonAreaSqMeters(pointsList)
         val areaHa = areaSqM / 10000.0
+        val areaAre = areaSqM / 100.0
+        val perimeterM = AreaMath.calculatePerimeterMeters(pointsList)
 
         binding.tvAreaResult.text = String.format(
             Locale.US,
             "Luas: %.2f m² (%.4f ha)",
             areaSqM,
             areaHa
+        )
+
+        binding.tvPerimeterResult.text = String.format(
+            Locale.US,
+            "Keliling: %.2f m | %.2f are",
+            perimeterM,
+            areaAre
         )
 
         val lastInfo = pointsList.lastOrNull()?.let {
@@ -415,6 +529,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         hybridLabelsOverlay?.onDetach(binding.mapView)
         binding.mapView.onDetach()
         super.onDestroy()

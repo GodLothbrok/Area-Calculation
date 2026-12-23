@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.AreaCalculator" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/amoled_black</item>
+        <item name="android:statusBarColor">@color/amoled_black</item>
+        <item name="android:navigationBarColor">@color/amoled_black</item>
+        <item name="colorPrimary">@color/pantone_serenity</item>
+        <item name="colorSecondary">@color/pantone_peach_fuzz</item>
+        <item name="android:colorBackground">@color/amoled_black</item>
+    </style>
+</resources>
